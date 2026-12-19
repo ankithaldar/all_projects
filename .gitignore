@@ -211,6 +211,7 @@ woe_iv_optimizer/data/
 woe_iv_optimizer/output/
 woe_iv_optimizer/logs/
 *.db
+*.db-*
 *.sqlite
 *.sqlite3
 
@@ -223,3 +224,6 @@ logs/
 **/conf/local/catalog.yml
 **/conf/*/secrets.yml
 **/docs
+
+.opencode/
+*/.opencode/

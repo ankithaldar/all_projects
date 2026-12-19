@@ -7,9 +7,14 @@ A single-file, fully type-hinted Python 3.10+ utility that orchestrates
 multi-level, parallel BigQuery runs with per-run configuration deep-merging,
 placeholder validation, retry logic, and a live TUI progress table.
 
+Every invocation runs under a batch ID -- generated, or supplied with --run_id
+to resume one -- announced in a banner before the config is loaded. Finished
+jobs are recorded in a small SQLite ledger beside the config, so re-running a
+batch skips the jobs it already completed.
+
 Usage:
   python run_etl_in_levels.py --all_configs config.yml [--dry_run]
-      [--max-concurrency N] [--time_set ISO8601]
+      [--max-concurrency N] [--time_set ISO8601] [--run_id ID]
 '''
 
 from __future__ import annotations
@@ -17,12 +22,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import hashlib
+import json
 import logging
 import re
 import signal
+import sqlite3
 import sys
 import time
 import typing as t
+import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Set
@@ -33,7 +43,9 @@ from google.cloud import bigquery
 from google.cloud.bigquery import QueryJob
 from rich.console import Console
 from rich.live import Live
+from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 SQL_DEBUG = False
 
@@ -470,6 +482,220 @@ def validate_placeholders(sql_files: list[Path], cfg: Config) -> None:
     sys.exit(1)
 
 
+# ---------- Batch ID and resume ledger --------------------------------------------
+
+
+class LedgerError(Exception):
+  '''Raised when the resume ledger cannot be read or written.'''
+  pass
+
+
+_BATCH_ID_PATTERN = r'[A-Za-z0-9._:-]{1,64}'
+
+_LEDGER_TABLE_SQL = '''
+SELECT name FROM sqlite_master WHERE type='table' AND name='completed_jobs'
+'''
+
+_LEDGER_DDL = '''
+CREATE TABLE IF NOT EXISTS completed_jobs (
+  run_id TEXT NOT NULL,
+  config_key TEXT NOT NULL,
+  level INTEGER NOT NULL,
+  sql_path TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, config_key, level, sql_path)
+)
+'''
+
+_LEDGER_INSERT_SQL = '''
+INSERT OR IGNORE INTO completed_jobs (run_id, config_key, level, sql_path, completed_at)
+VALUES (?, ?, ?, ?, ?)
+'''
+
+
+def generate_run_id() -> str:
+  '''Build a fresh batch ID from the UTC clock and six random hex digits.
+
+  Returns:
+    An ID shaped ``run-YYYYMMDDTHHMMSSZ-xxxxxx``.
+  '''
+  stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+  return f'run-{stamp}-{uuid.uuid4().hex[:6]}'
+
+
+def resolve_batch_id(supplied: Optional[str]) -> str:
+  '''Return the batch ID for this invocation, generating one when omitted.
+
+  A supplied ID is trimmed and validated so it is safe to print in the banner
+  and to store in the ledger. Control characters, interior whitespace and
+  anything outside the documented charset are rejected.
+
+  Args:
+    supplied: The --run_id value, or None when the flag was not passed.
+
+  Returns:
+    The generated or trimmed batch ID.
+
+  Raises:
+    ConfigurationError: If `supplied` is empty, longer than 64 characters or
+      holds a character outside ``[A-Za-z0-9._:-]``.
+  '''
+  if supplied is None:
+    return generate_run_id()
+  batch_id = supplied.strip()
+  if not re.fullmatch(_BATCH_ID_PATTERN, batch_id):
+    raise ConfigurationError(
+      f'Invalid --run_id {supplied!r}: use 1-64 characters from [A-Za-z0-9._:-]'
+    )
+  return batch_id
+
+
+def canonical_json(data: t.Any) -> str:
+  '''Serialize `data` to the canonical JSON text used for config identity.
+
+  Keys are sorted and separators are tight, so two configs that differ only in
+  key order or whitespace serialize alike. ``default=str`` turns YAML scalars
+  such as dates and bytes into deterministic text instead of raising.
+
+  Args:
+    data: A config mapping, or any value inside one.
+
+  Returns:
+    The canonical JSON representation of `data`.
+  '''
+  return json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True, default=str)
+
+
+def sha256_hex(text: str) -> str:
+  '''Return the SHA-256 digest of `text` as lowercase hex.
+
+  Args:
+    text: The text to hash.
+
+  Returns:
+    The 64-character hex digest.
+  '''
+  return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def config_key(cfg_dict: ConfigDict) -> str:
+  '''Return the identity hash of one resolved run config.
+
+  Two runs share a key -- and therefore a set of ledger rows -- only when their
+  canonical JSON matches. Any edit to a value (a retry count, a scheduled_time
+  string) gives the config a new identity, so it runs again.
+
+  Args:
+    cfg_dict: A resolved run config.
+
+  Returns:
+    The hex SHA-256 of the config's canonical JSON.
+  '''
+  return sha256_hex(canonical_json(cfg_dict))
+
+
+def print_run_banner(console: Console, run_id: str, db_path: Path, dry_run: bool) -> None:
+  '''Print the batch ID and ledger path before any config is loaded.
+
+  The body is rendered as Text so a path containing square brackets is shown
+  literally rather than being read as rich markup.
+
+  Args:
+    console: Console to print the banner to.
+    run_id: The resolved batch ID.
+    db_path: Ledger file this batch reads and writes.
+    dry_run: When True, the banner is marked DRY RUN.
+  '''
+  body_text = f'{run_id}\n{db_path}' + ('\nDRY RUN' if dry_run else '')
+  console.print(Panel.fit(Text(body_text), title='RUN ID'))
+
+
+class RunLedger:
+  '''Append-only SQLite record of finished jobs, keyed by batch and config.
+
+  Every call opens its own short-lived connection: there is no shared handle
+  and no lock, so worker threads can record completions without coordinating.
+  '''
+
+  def __init__(self, path: Path) -> None:
+    '''Point the ledger at a SQLite file.
+
+    Args:
+      path: Ledger file, created by the first mark_done call.
+    '''
+    self.path = path
+
+  def completed(self, batch_id: str) -> set[tuple[str, int, str]]:
+    '''Return the (config_key, level, sql_path) pairs `batch_id` already ran.
+
+    A missing file, a database without the completed_jobs table and an empty
+    result set all mean nothing has completed yet. Every other failure -- an
+    unreadable path, a corrupt file, an incompatible schema -- raises, since
+    treating it as empty would silently re-run a whole batch.
+
+    Args:
+      batch_id: Batch whose completed pairs to read.
+
+    Returns:
+      The completed (config_key, level, sql_path) tuples, empty when none.
+
+    Raises:
+      LedgerError: If the ledger exists but cannot be read as expected.
+    '''
+    try:
+      if not self.path.exists():
+        return set()
+      with closing(sqlite3.connect(self.path)) as conn:
+        if conn.execute(_LEDGER_TABLE_SQL).fetchone() is None:
+          return set()
+        rows = conn.execute(
+          'SELECT config_key, level, sql_path FROM completed_jobs WHERE run_id = ?',
+          (batch_id,),
+        ).fetchall()
+      return {(str(key), int(level), str(sql_path)) for key, level, sql_path in rows}
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      raise LedgerError(f'Cannot read the run ledger at {self.path}: {exc}') from exc
+
+  def mark_done(
+    self,
+    batch_id: str,
+    config_key: str,  # pylint: disable=redefined-outer-name
+    level: int,
+    sql_path: str,
+  ) -> None:
+    '''Record one finished job as complete for `batch_id`.
+
+    The INSERT is idempotent, so the at-least-once window after a crash (job
+    succeeded, row not yet written) costs a duplicate run and nothing more. The
+    transaction commits before this call returns, so a stored row is durable.
+
+    Args:
+      batch_id: Batch the job ran under.
+      config_key: Identity hash of the run config the job belongs to.
+      level: Dependency level the job ran in.
+      sql_path: SQL file the job executed.
+
+    Raises:
+      LedgerError: If the row cannot be written.
+    '''
+    try:
+      with closing(sqlite3.connect(self.path)) as conn:
+        with conn:
+          conn.execute(_LEDGER_DDL)
+          conn.execute(
+            _LEDGER_INSERT_SQL,
+            (
+              batch_id,
+              config_key,
+              level,
+              sql_path,
+              datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            ),
+          )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      raise LedgerError(f'Cannot record a completed job in {self.path}: {exc}') from exc
+
+
 # ---------- BigQuery Execution ----------------------------------------------------
 
 
@@ -480,6 +706,9 @@ class BQRunner:
     self,
     client: bigquery.Client,
     cfg: Config,
+    batch_id: str,
+    config_key: str,  # pylint: disable=redefined-outer-name
+    ledger: RunLedger,
     global_sem: asyncio.Semaphore,
     dry_run: bool,
     universal_time: Optional[datetime]
@@ -489,12 +718,18 @@ class BQRunner:
     Args:
       client: Shared BigQuery client, used from worker threads.
       cfg: The merged config for this run.
+      batch_id: Batch whose ledger rows record this run's completions.
+      config_key: Identity hash of this run config, part of the ledger key.
+      ledger: Resume ledger recording completed jobs.
       global_sem: Semaphore shared by every runner, capping total concurrency.
-      dry_run: When True, submit nothing and report DRY_SUCCESS.
+      dry_run: When True, submit nothing, report DRY_SUCCESS and skip the ledger.
       universal_time: Overrides every run's scheduled_time when set.
     '''
     self.client = client
     self.cfg = cfg
+    self.batch_id = batch_id
+    self.config_key = config_key
+    self.ledger = ledger
     self.global_sem = global_sem
     self.dry_run = dry_run
     self._to_cancel: list[asyncio.Task[t.Any]] = []
@@ -522,7 +757,7 @@ class BQRunner:
   async def _run_with_retry(
     self,
     sql_path: Path,
-    run_id: str,
+    config_label: Optional[str],
     level: int,
     semaphore: asyncio.Semaphore,
     progress: 'ProgressTracker',
@@ -531,16 +766,20 @@ class BQRunner:
 
     Waits for the run's scheduled time, submits the job through the blocking
     BigQuery client on a worker thread, and retries up to `max_retries` times
-    with `min(2 ** attempt, max_backoff_seconds)` seconds between attempts.
+    with `min(2 ** attempt, max_backoff_seconds)` seconds between attempts. A
+    successful job is recorded in the ledger before the row turns SUCCESS; a
+    ledger failure is not retried, because re-submitting work the batch already
+    ran would only fail the same way again.
 
     Args:
       sql_path: Path to the .sql file to execute.
-      run_id: Identifier of the run config this job belongs to.
+      config_label: Per-config label shown in the progress table and job ID.
       level: Dependency level this job is executing in.
       semaphore: Per-level concurrency limit.
       progress: Tracker to publish job state to.
 
     Raises:
+      LedgerError: If the completion cannot be recorded.
       Exception: The last failure, once retries are exhausted.
     '''
     max_retries: int = int(self.cfg.get('max_retries', 20))
@@ -561,13 +800,13 @@ class BQRunner:
       attempt = 0
       task = asyncio.current_task()
       while True:
-        job_id = f'bq_parallel_run__{run_id}__{sql_path.stem}__{level}__{int(time.time()*1000)}'
+        job_id = f'bq_parallel_run__{config_label}__{sql_path.stem}__{level}__{int(time.time()*1000)}'
         try:
           logger.debug('Submitting job', job_id=job_id, sql=str(sql_path))
-          await progress.update(run_id, str(sql_path), job_id, 'PENDING')
+          await progress.update(config_label, str(sql_path), job_id, 'PENDING')
           if self.dry_run:
             await asyncio.sleep(0.1)
-            await progress.update(run_id, str(sql_path), job_id, 'DRY_SUCCESS')
+            await progress.update(config_label, str(sql_path), job_id, 'DRY_SUCCESS')
             return
           job: QueryJob = await asyncio.to_thread(
             self.client.query,
@@ -580,7 +819,7 @@ class BQRunner:
           # the job to cancel.
           self._live_jobs[task] = job
           await progress.update(
-            run_id,
+            config_label,
             str(sql_path),
             job_id,
             'RUNNING',
@@ -588,14 +827,27 @@ class BQRunner:
           )
           await asyncio.to_thread(job.result)
           self._forget_job(task)
+          await asyncio.to_thread(
+            self.ledger.mark_done,
+            self.batch_id,
+            self.config_key,
+            level,
+            str(sql_path),
+          )
           await progress.update(
-            run_id,
+            config_label,
             str(sql_path),
             job_id,
             'SUCCESS',
             job=job,
           )
           return
+        # A broken ledger is not a transient job failure: retrying would submit
+        # the same job again and then fail on the same write.
+        except LedgerError:
+          self._forget_job(task)
+          await progress.update(config_label, str(sql_path), job_id, 'FAILED')
+          raise
         # Retry on any failure: transient BigQuery, network and quota errors all
         # arrive as different exception types and the retry loop is the only
         # place that knows how to back off.
@@ -608,7 +860,7 @@ class BQRunner:
           )
           if attempt >= max_retries:
             self._forget_job(task)
-            await progress.update(run_id, str(sql_path), job_id, 'FAILED')
+            await progress.update(config_label, str(sql_path), job_id, 'FAILED')
             raise
           backoff = min(2**attempt, max_backoff)
           await asyncio.sleep(backoff)
@@ -621,7 +873,7 @@ class BQRunner:
   def create_task(
     self,
     sql_path: Path,
-    run_id: str,
+    config_label: Optional[str],
     level: int,
     semaphore: asyncio.Semaphore,
     progress: 'ProgressTracker',
@@ -630,7 +882,7 @@ class BQRunner:
 
     Args:
       sql_path: Path to the .sql file to execute.
-      run_id: Identifier of the run config this job belongs to.
+      config_label: Per-config label shown in the progress table and job ID.
       level: Dependency level this job is executing in.
       semaphore: Per-level concurrency limit.
       progress: Tracker to publish job state to.
@@ -639,8 +891,8 @@ class BQRunner:
       The spawned task.
     '''
     task = asyncio.create_task(
-      self._run_with_retry(sql_path, run_id, level, semaphore, progress),
-      name=f'{run_id}__{sql_path.stem}',
+      self._run_with_retry(sql_path, config_label, level, semaphore, progress),
+      name=f'{config_label}__{sql_path.stem}',
     )
     self._to_cancel.append(task)
     return task
@@ -761,26 +1013,37 @@ class Orchestrator:
   def __init__(
     self,
     project_id: str,
-    run_configs: list[tuple[str, ConfigDict]],
+    batch_id: str,
+    run_configs: list[ConfigDict],
     level_map: dict[int, list[str]],
     dry_run: bool,
     max_concurrency: int,
-    universal_time: Optional[datetime]
+    universal_time: Optional[datetime],
+    ledger: RunLedger,
   ) -> None:
     '''Create the orchestrator for one batch of runs.
 
+    The config keys are computed here, before any level parses scheduled_time
+    and mutates its config dict in place, so every level hashes the config the
+    caller supplied.
+
     Args:
       project_id: Project the BigQuery client runs as.
+      batch_id: Batch ID whose ledger rows decide what still has to run.
       run_configs: One merged config per parallel run.
       level_map: Dependency level -> SQL files for that level.
       dry_run: When True, validate and simulate instead of submitting.
       max_concurrency: Job cap applied per level.
       universal_time: When set, overrides every run's scheduled_time.
+      ledger: Resume ledger recording completed jobs.
     '''
+    self.config_keys = [config_key(c) for c in run_configs]
+    self.batch_id = batch_id
     self.run_configs = run_configs
     self.level_map = level_map
     self.dry_run = dry_run
     self.max_concurrency = max_concurrency
+    self.ledger = ledger
     self.client = bigquery.Client(project=project_id)
     self.global_sem = asyncio.Semaphore(10)  # hard global cap
     self.progress = ProgressTracker()
@@ -788,9 +1051,14 @@ class Orchestrator:
     self._shutting_down = False
     self.universal_time = universal_time
     self.bq_runners: list[BQRunner] = []
+    self.completed: set[tuple[str, int, str]] = set()
 
   async def run(self) -> bool:
     '''Run every level in order and report overall success.
+
+    The resume line logs every ledger row for the batch as `completed`, which
+    can exceed this batch's job count when a config gained or lost SQL files,
+    so the total-job count is logged beside it.
 
     Returns:
       True if every level completed with no failed job, False otherwise.
@@ -802,6 +1070,25 @@ class Orchestrator:
     all_sql_files = {Path(p) for lst in self.level_map.values() for p in lst}
     for run_config in self.run_configs:
       validate_placeholders(all_sql_files, Config(run_config))
+
+    self.completed = await asyncio.to_thread(self.ledger.completed, self.batch_id)
+    total_jobs = len(self.run_configs) * sum(len(paths) for paths in self.level_map.values())
+    config_prefixes = sorted({key[:12] for key in self.config_keys})
+    if self.completed:
+      logger.info(
+        'Resuming run',
+        batch_id=self.batch_id,
+        completed=len(self.completed),
+        total_jobs=total_jobs,
+        config_keys=config_prefixes,
+      )
+    else:
+      logger.info(
+        'Starting fresh run',
+        batch_id=self.batch_id,
+        total_jobs=total_jobs,
+        config_keys=config_prefixes,
+      )
 
     with Live(self.progress.render(), refresh_per_second=1, console=self.console) as live:
       self.live = live
@@ -817,6 +1104,10 @@ class Orchestrator:
   async def _run_level(self, level: int) -> bool:
     '''Run every job in one level and report success.
 
+    A (config, level, SQL) pair already in the ledger is reported SKIPPED
+    instead of submitted, so a resumed batch only pays for the work still
+    missing. A level with nothing left to run succeeds without a task.
+
     Args:
       level: The dependency level to execute.
 
@@ -827,30 +1118,42 @@ class Orchestrator:
     semaphore = asyncio.Semaphore(self.max_concurrency)
     tasks: list[asyncio.Task[t.Any]] = []
 
-    for run_override in self.run_configs:
-      cfg = Config(run_override)
+    for cfg_dict, cfg_key in zip(self.run_configs, self.config_keys):
+      cfg = Config(cfg_dict)
 
-      # Run each of the run configs at the exact time set
-      if cfg.get('scheduled_time'):
-        cfg['scheduled_time'] = parse_time(cfg['scheduled_time'])
+      # Run each of the run configs at the exact time set. A later level sees
+      # the datetime a previous level stored and must not parse it again.
+      if isinstance(cfg_dict.get('scheduled_time'), str):
+        cfg['scheduled_time'] = parse_time(cfg_dict['scheduled_time'])
 
-      runner = BQRunner(self.client, cfg, self.global_sem, self.dry_run, self.universal_time)
+      runner = BQRunner(
+        self.client,
+        cfg,
+        self.batch_id,
+        cfg_key,
+        self.ledger,
+        self.global_sem,
+        self.dry_run,
+        self.universal_time,
+      )
       # Retained so _shutdown can reach the runner's live BigQuery jobs.
       self.bq_runners.append(runner)
 
+      config_label = cfg_dict.get('run_id')
       for sql_path in sql_files:
-        task = runner.create_task(
-          sql_path,
-          run_override.get('run_id'),
-          level,
-          semaphore,
-          self.progress,
-        )
-        tasks.append(task)
+        if (cfg_key, level, str(sql_path)) in self.completed:
+          await self.progress.update(config_label, str(sql_path), '-', 'SKIPPED')
+        else:
+          tasks.append(runner.create_task(sql_path, config_label, level, semaphore, self.progress))
+
+    if not tasks:
+      logger.info('Level %s: all jobs already complete, skipping', level)
+      return True
+
     results = await asyncio.gather(*tasks, return_exceptions=True)
-    failed = [r for r in results if isinstance(r, Exception)]
+    failed = [result for result in results if isinstance(result, Exception)]
     for exc in failed:
-      logger.error('Level task failed', level=level, exc=exc)
+      logger.error('Level task failed', level=level, exc=exc, error_type=type(exc).__name__)
     return not failed
 
   async def _shutdown(self) -> None:
@@ -876,14 +1179,15 @@ def parse_cli() -> argparse.Namespace:
   '''Parse the command line arguments for the runner.
 
   Returns:
-    The parsed namespace holding all_configs, dry_run, max_concurrency and
-    time_set.
+    The parsed namespace holding all_configs, dry_run, max_concurrency,
+    time_set and run_id.
   '''
   parser = argparse.ArgumentParser(description='Parallel BigQuery runner with per-run configs')
   parser.add_argument('--all_configs', required=True, type=Path, help='Path to base_config.yaml')
   parser.add_argument('--dry_run', action='store_true', help='Validate only, do not execute')
   parser.add_argument('--max-concurrency', type=int, help='Override max concurrency per level')
   parser.add_argument('--time_set', type=parse_time, default=None, help='Wait until specific time to start execution')
+  parser.add_argument('--run_id', type=str, default=None, help='Batch ID to resume; generated when omitted')
   return parser.parse_args()
 
 
@@ -891,10 +1195,19 @@ async def main() -> None:
   '''Load the config, build the orchestrator and run every level.
 
   Exits:
-    With status 0 when every level succeeded, 1 on validation failure or any
-    failed job.
+    With status 0 when every level succeeded, 1 on an invalid --run_id, a
+    validation failure, an unreadable ledger or any failed job.
   '''
   args = parse_cli()
+  try:
+    batch_id = resolve_batch_id(args.run_id)
+  except ConfigurationError as exc:
+    logger.error('Invalid batch ID', exc=exc)
+    sys.exit(1)
+
+  db_path = args.all_configs.with_name(f'{args.all_configs.stem}.state.db')
+  print_run_banner(Console(), batch_id, db_path, args.dry_run)
+
   all_configs = load_config(args.all_configs)
 
   base_cfg = all_configs['base_config']
@@ -906,17 +1219,23 @@ async def main() -> None:
 
   orch = Orchestrator(
     base_cfg['billing_project'],
+    batch_id,
     [resolver.resolve(deep_merge(base_cfg, cfg)) for cfg in run_cfgs],
     level_map,
     dry_run=args.dry_run,
     max_concurrency=max_concurrency,
-    universal_time=args.time_set or None
+    universal_time=args.time_set or None,
+    ledger=RunLedger(db_path),
   )
 
   if args.time_set:
     await wait_until(args.time_set)
 
-  ok = await orch.run()
+  try:
+    ok = await orch.run()
+  except LedgerError as exc:
+    logger.error('Ledger failure', exc=exc)
+    sys.exit(1)
   sys.exit(0 if ok else 1)
 
 
